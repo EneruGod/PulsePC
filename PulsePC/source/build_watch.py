@@ -6,6 +6,9 @@ sdk=Path(os.environ['WP2_SDK'])
 sys.path.insert(0,str(sdk/'src'))
 from wp2apps import package
 llvm=Path(os.environ.get("LLVM_BIN",""))
+zig=os.environ.get('ZIG_EXE')
+cc=[zig,'clang'] if zig else [str(llvm/'clang')]
+ld=[zig,'ld.lld'] if zig else [str(llvm/'lld'),'-flavor','gnu']
 def icon():
     # WP2I RGB565 + alpha. Monitor and a rising temperature trace.
     data=bytearray(struct.pack("<4sBBHHHI",b"WP2I",1,5,96,96,0,96*96*3))
@@ -35,10 +38,10 @@ def build():
         objs=[]
         for unit in (info, src/'watch'/'pulse.c'):
             obj=path/(unit.stem+'.o')
-            subprocess.run([str(llvm/'clang'),'-target','thumbv7em-none-eabi','-mcpu=cortex-m4','-mthumb','-mfloat-abi=soft','-mno-movt','-ffreestanding','-fno-builtin','-Oz','-Wall','-Wextra','-Werror','-c',str(unit),'-o',str(obj)],check=True)
+            subprocess.run([*cc,'-target','thumbv7em-none-eabi','-mcpu=cortex-m4','-mthumb','-mfloat-abi=soft','-mno-movt','-ffreestanding','-fno-builtin','-Oz','-Wall','-Wextra','-Werror','-c',str(unit),'-o',str(obj)],check=True)
             objs.append(str(obj))
         out=path/'pulse.elf'
-        subprocess.run([str(llvm/'lld'),'-flavor','gnu','--emit-relocs','-T',str(sdk/'sdk/cmf-wp2-app/app.ld'),*objs,'-o',str(out)],check=True)
+        subprocess.run([*ld,'--emit-relocs','-T',str(sdk/'sdk/cmf-wp2-app/app.ld'),*objs,'-o',str(out)],check=True)
         elf=out.read_bytes()
         image=bytearray()
         for _,typ,flags,addr,off,size,*_ in package._sections(elf):
@@ -49,7 +52,7 @@ def build():
         relocs=package.relocations(elf)
         minor=package.abi_minor(image,elf)
         assert minor==1 and image.count(b'PULSEPC_CFG_001\0')==1
-        data=package.pack(bytes(image),name="pulse-pc",version=1048576,entry=entry,relocs=relocs,abi_minor=minor)
+        data=package.pack(bytes(image),name="pulse-pc",version=2097155,entry=entry,relocs=relocs,abi_minor=minor)
         p=package.parse(data)
         assert package.models(p.image)==['wp2'] and len(data)<=131072
         (src/'agent'/'watch.tpl').write_bytes(data)
