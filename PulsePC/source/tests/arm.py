@@ -36,7 +36,7 @@ def http(state,path='/p',method='GET',auth='',body=b''):
     return int(headers.split()[1]),data
 
 class Watch:
-    def __init__(self,long=False):
+    def __init__(self,long=False,minor=1):
         self.now=200
         self.state=State(bytes(range(32)),'phone-key',lambda:self.now/1000)
         self.state.configure(('pc' if not long else 'longhostname'*4)+'.tail123.ts.net.')
@@ -51,12 +51,13 @@ class Watch:
             struct.pack_into('<I',image,offset,BASE+value)
         for addr,size in ((BASE,131072),(API,4096),(TRAP,4096),(STACK,8192)):u.mem_map(addr,size)
         u.mem_write(BASE,bytes(image))
-        u.mem_write(API,struct.pack('<4H9I',1,3,466,466,*(TRAP+1+i*4 for i in range(9))))
-        u.mem_write(TRAP,b'\x70\x47\x00\xbf'*10)
+        self.moves=False;self.owns_back=False
+        u.mem_write(API,struct.pack('<4H16I',1,minor,466,466,*(TRAP+1+i*4 for i in range(16))))
+        u.mem_write(TRAP,b'\x70\x47\x00\xbf'*16)
         u.reg_write(UC_ARM_REG_SP,STACK+8192)
         u.reg_write(UC_ARM_REG_LR,TRAP+37)
         u.reg_write(UC_ARM_REG_R0,API)
-        u.hook_add(UC_HOOK_CODE,self.trap,begin=TRAP,end=TRAP+40)
+        u.hook_add(UC_HOOK_CODE,self.trap,begin=TRAP,end=TRAP+64)
         self.pc=BASE+pkg.entry
         self.queue=[];self.inbox=[];self.posts=[];self.reply=True;self.auth='phone-key'
         self.frames=0;self.extra=b'';self.labels=[];self.used=0;self.stopped=False
@@ -66,6 +67,9 @@ class Watch:
     def service(self,b):
         assert b[:3]==b'R1Q' and len(b)<=128
         if not self.reply:return
+        if b[4]==1:
+            self.inbox.append(b'R1A'+b[3:4]+bytes((0,0,1,0x40,0x41)))
+            return
         method='GET';body=b''
         if b[4]==0x40:url=b[5:]
         else:
@@ -77,8 +81,8 @@ class Watch:
             assert arg[0]==1
             url=arg[2:2+arg[1]];body=arg[2+arg[1]:]
             method='POST';self.posts.append(body)
-        assert url.decode()==self.state.site+'/p'
-        code,response=http(self.state,'/p',method,self.auth,body)
+        assert url.decode()==self.state.site+'/v'
+        code,response=http(self.state,'/v',method,self.auth,body)
         a=b'R1A'+b[3:4]+b'\0'
         count=1+int(bool(response))
         self.inbox.append(a+bytes([0,count])+struct.pack('<HH',code,len(response)))
@@ -111,8 +115,8 @@ class Watch:
         elif op==2:self.frames+=1
         elif op==3:
             if self.queue:
-                k,x,y=self.queue.pop(0)
-                u.mem_write(a,struct.pack('<Bxhhh',k,x,y,0));result=1
+                k,x,y,*delta=self.queue.pop(0)
+                u.mem_write(a,struct.pack('<Bxhhh',k,x,y,delta[0] if delta else 0));result=1
             elif not self.inbox:
                 self.stopped=True
                 u.emu_stop()
@@ -124,6 +128,10 @@ class Watch:
                 buf=self.inbox.pop(0)
                 assert len(buf)<=b
                 u.mem_write(a,buf);result=len(buf)
+        elif op==14:
+            msg=bytes(u.mem_read(a,b));assert msg[:-1]==bytes([32,1,0,0])
+            self.moves=bool(msg[-1])
+        elif op==15:self.owns_back=bool(a)
         elif op==9:
             self.stopped=True;self.exited=True;u.emu_stop();return
         else:raise AssertionError(op)
@@ -157,7 +165,7 @@ class Integration(unittest.TestCase):
         w.tap(130,320);w.confirm()
         self.assertEqual(w.state.pending,'s');self.assertIn('ОТМЕНИТЬ',w.labels)
         w.snap('count')
-        self.assertEqual(http(w.state,'/p','POST',w.auth,w.posts[0])[0],409)
+        self.assertEqual(http(w.state,'/v','POST',w.auth,w.posts[0])[0],409)
         w.run(2010);w.tap(230,340)
         self.assertEqual(w.state.pending,'-')
         self.assertEqual(len(w.posts),2)
