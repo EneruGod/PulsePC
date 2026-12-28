@@ -29,13 +29,15 @@ def dispatch(server,conn):
             total+=len(data)
             protocol.receive_data(data)
         elif isinstance(event,h11.Request):
-            if event.target!=b'/p' or event.method not in (b'GET',b'POST'):return 404,b''
+            if event.target not in (b'/p',b'/v') or event.method not in (b'GET',b'POST'):return 404,b''
+            v2=event.target==b'/v'
             keys=[v for k,v in event.headers if k==b'x-pulse-key']
             if len(keys)!=1 or not hmac.compare_digest(keys[0],state.header.encode('ascii')):
                 return 401,b''
             method=event.method.decode('ascii')
-            expected=57 if method=='POST' else 0
+            expected=(65 if v2 else 57) if method=='POST' else 0
             headers=dict(event.headers)
+            if v2 and method=='POST' and headers.get(b'content-length')==b'35':expected=35
             if b'transfer-encoding' in headers or b'expect' in headers:return 400,b''
             if headers.get(b'content-length',b'0')!=str(expected).encode('ascii'):return 400,b''
         elif isinstance(event,h11.Data):
@@ -47,7 +49,7 @@ def dispatch(server,conn):
                 if (not server.armed.is_set() or not server.site or state.closed
                         or server.site!=state.funnel_site or server.site!=state.site):
                     return 404,b''
-                return state.request(method,keys[0].decode('ascii'),bytes(body))
+                return state.request(method,keys[0].decode('ascii'),bytes(body),v2)
         else:return 400,b''
 
 class APIHandler(socketserver.BaseRequestHandler):

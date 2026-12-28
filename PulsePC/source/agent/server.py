@@ -63,15 +63,18 @@ class Handler(BaseHTTPRequestHandler):
                         output=(200,state.package,'application/octet-stream',True)
             if output:return self.reply(*output)
             return self.reply(404)
-        if self.path!='/p':return self.reply(404)
+        if self.path not in ('/p','/v'):return self.reply(404)
+        v2=self.path=='/v'
         if len(self.headers.get_all('X-Pulse-Key',[]))!=1:return self.reply(401)
         length=self.headers.get('Content-Length','0')
-        expected=57 if self.command=='POST' else 0
+        expected=(65 if v2 else 57) if self.command=='POST' else 0
+        if v2 and self.command=='POST' and length=='35':expected=35
         if length!=str(expected):return self.reply(400)
         body=self.rfile.read(expected)
+        if len(body)!=expected:return self.reply(400)
         with state.lock:
             if state.funnel_site:return self.reply(404)
-            code,resp=state.request(self.command,self.headers['X-Pulse-Key'],body)
+            code,resp=state.request(self.command,self.headers['X-Pulse-Key'],body,v2)
         self.reply(code,resp)
     do_GET=route
     do_POST=route

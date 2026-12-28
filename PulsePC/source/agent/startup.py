@@ -51,8 +51,8 @@ class Startup:
         self.link=self.folder/'Pulse PC.lnk'
         self.grant=self.home/'remember-power.dat'
         self.mode=self.home/'funnel.dat'
-        self.target=self.home/'app-1.3'/'PulsePC.exe'
-        self.previous=self.home/'app-1.2'/'PulsePC.exe'
+        self.target=self.home/'app-2.0-beta4'/'PulsePC.exe'
+        self.previous=self.home/'app-2.0-beta3'/'PulsePC.exe'
 
     def registered(self,target=None):
         if not self.link.is_file():return False
@@ -63,7 +63,8 @@ class Startup:
                 Path(link.GetPath(4)[0])==(target or self.target))
 
     def owned(self):
-        return self.registered() or self.registered(self.previous)
+        return self.registered() or self.registered(self.previous) or any(
+            self.registered(self.home/v/'PulsePC.exe') for v in ('app-1.2','app-1.3','app-2.0','app-2.0-beta2'))
 
     def enabled(self):
         return self.registered() and self.target.is_file()
@@ -81,7 +82,7 @@ class Startup:
             if content[:2]!=b'MZ':raise ValueError('Не удалось проверить файл PulsePC.exe.')
             write_atomic(self.target,content)
             if self.target.read_bytes()!=content:raise OSError('Ошибка проверки копии Pulse PC.')
-            for rel in ('START.html','guide/main.png','guide/confirm.png','guide/count.png'):
+            for rel in ('START.html','guide/main.png','guide/confirm.png','guide/count.png','guide/perf.png','guide/menu.png','guide/pad.png','guide/media.png','guide/windows.png','guide/link.png','guide/point.png','guide/swipe.png'):
                 src=exe.parent/rel
                 if src.is_file():write_atomic(self.target.parent/rel,src.read_bytes())
         self.folder.mkdir(exist_ok=True,parents=True)

@@ -2,8 +2,11 @@
 import os,sys,threading,queue,secrets,webbrowser,time,ctypes
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox,filedialog
+from tkinter import messagebox,filedialog,ttk
+import capture
 from core import State,keys
+from controls import MEDIA,DESKTOP,execute
+from performance import monitor
 from server import Local
 from windows import Tunnel,power,poll
 from sensor_log import load_folder,save_folder,NONE
@@ -27,7 +30,7 @@ def qr_matrix(url):
 class App:
     def __init__(self,root,state,startup=None):
         self.root=root;self.s=state;self.stop=threading.Event()
-        self.tunnel=None;self.popup=None;self.netready=False;self.tick_id=None;self.alerted=False
+        self.netready=False;self.tunnel=None;self.popup=None;self.netready=False;self.tick_id=None;self.alerted=False
         self.startup=startup
         self.retry=Reconnect()
         self.deadline=None
@@ -37,10 +40,13 @@ class App:
         self.keep=tk.BooleanVar(value=False)
         self.start_error=''
         self.legacy=False
+        self.capture=None
+        self.fps_info=''
+        self.last_game=None
         try:
             if startup:
                 self.autostart.set(startup.enabled())
-                self.legacy=startup.registered(startup.previous)
+                self.legacy=not self.autostart.get() and startup.owned()
                 state.funnel_site=startup.funnel_site(state)
         except Exception:
             self.start_error='Не удалось прочитать ярлык автозапуска.'
@@ -49,7 +55,7 @@ class App:
         self.public=tk.BooleanVar(value=bool(state.funnel_site))
         state.folder=load_folder() if '--self-test' not in sys.argv else None
         state.sensor_msg='Проверяю датчики…'
-        root.title('Pulse PC 1.3   ·   CMF Watch Pro 2')
+        root.title('Pulse PC 2.0 beta 4   ·   CMF Watch Pro 2')
         root.configure(bg=BG);root.resizable(False,False)
         root.protocol('WM_DELETE_WINDOW',self.close)
         # A second line of network status or a large Windows font can make the
@@ -77,7 +83,7 @@ class App:
         root.bind('<MouseWheel>',wheel)
         body.bind('<Configure>',resize)
         head=tk.Frame(body,bg=BG);head.pack(fill='x')
-        label(head,'PULSE PC',ACC,20,True).pack(side='left')
+        label(head,'PULSE PC   2.0 β4',ACC,20,True).pack(side='left')
         self.link=label(head,'Ожидание часов',DIM,10,True);self.link.pack(side='right')
         row=tk.Frame(body,bg=BG);row.pack(fill='x',pady=(8,3))
         self.tiles=[]
@@ -87,6 +93,8 @@ class App:
             label(tile,tag,c,10,True).pack()
             v=label(tile,'—',FG,24,True)
             v.pack();self.tiles.append(v)
+        self.metrics=label(body,'',FG,10,True,wraplength=505,justify='left')
+        self.metrics.pack(anchor='w',pady=(3,1))
         sensor_bar=tk.Frame(body,bg=BG)
         sensor_bar.pack(fill='x',pady=(3,10))
         button(sensor_bar,'Папка LHM',self.select_folder).pack(side='right')
@@ -129,10 +137,28 @@ class App:
             widget.pack(anchor='w')
             return widget
         self.auto_box=option('Запускать свёрнутым и подключаться',self.autostart,self.change_auto)
-        if self.legacy:self.auto_box.config(text='Обновить автозапуск с 1.2 до 1.3')
+        if self.legacy:self.auto_box.config(text='Обновить автозапуск до 2.0 beta 4')
         self.keep_box=option('Запомнить разрешение на управление питанием',self.keep,self.change_keep)
         self.auto_note=label(form,'',DIM,10,wraplength=460,justify='left')
         self.auto_note.pack(anchor='w')
+        extra=tk.Frame(body,bg=CARD,padx=16,pady=10)
+        extra.pack(fill='x',pady=(10,0),before=self.box.master)
+        top=tk.Frame(extra,bg=CARD);top.pack(fill='x')
+        label(top,'Пульт с часов',ACC,12,True).pack(side='left')
+        button(top,'CSV',self.pick_fps).pack(side='right')
+        self.fps_btn=button(top,'FPS · игра',self.game_fps)
+        self.fps_btn.pack(side='right',padx=6)
+        self.toggles={}
+        for flag,caption in [(MEDIA,'Мультимедиа'),(DESKTOP,'Тачпад и команды Windows')]:
+            var=tk.BooleanVar(value=False)
+            box=tk.Checkbutton(extra,text=caption,variable=var,command=lambda f=flag:self.change_input(f),
+                bg=CARD,fg=FG,activebackground=CARD,activeforeground=FG,selectcolor=QUIET,highlightthickness=0,
+                disabledforeground='#7891a1',font=('Segoe UI',11),pady=2,padx=0)
+            box.pack(anchor='w');self.toggles[flag]=(box,var)
+        self.control_note=label(extra,'',DIM,10,wraplength=456,justify='left')
+        self.control_note.pack(anchor='w')
+        self.perf_note=label(extra,'',DIM,10,wraplength=458,justify='left')
+        self.perf_note.pack(anchor='w')
         bottom=tk.Frame(body,bg=BG);bottom.pack(fill='x',pady=(12,0))
         label(bottom,'Закрытие окна останавливает связь до запуска.',DIM,10).pack(side='left')
         helpbtn=label(bottom,'Инструкция',BLUE,10,True,cursor='hand2');helpbtn.pack(side='right')
@@ -141,6 +167,92 @@ class App:
         root.update_idletasks()
         resize()
         root.update_idletasks()
+    def reset_fps(self):
+        with self.s.lock:
+            self.s.frames=None
+            if self.capture:
+                self.capture.close()
+                self.capture=None
+            self.s.fps_path=None;self.s.fps_note=''
+            self.s.performance=(*self.s.performance[:-1],None)
+        self.fps_info=''
+    def game_fps(self):
+        if self.capture or self.s.fps_path:
+            self.reset_fps()
+            return
+        games=capture.windows()
+        if not games:
+            messagebox.showinfo('FPS','Запустите саму игру и дождитесь её окна. Одного лаунчера HoYoPlay недостаточно.',parent=self.root)
+            return
+        dlg=tk.Toplevel(self.root,bg=CARD)
+        dlg.title('FPS · выбор игры');dlg.transient(self.root);dlg.resizable(False,False)
+        body=tk.Frame(dlg,bg=CARD,padx=22,pady=20);body.pack()
+        label(body,'Выбери запущенную игру',FG,15,True).pack(anchor='w')
+        names=[f'{g[0]}   ·   PID {g[1]}' for g in games]
+        game=ttk.Combobox(body,values=names,state='readonly',width=43,font=('Segoe UI',11))
+        game.pack(anchor='w',fill='x',pady=12)
+        if self.last_game in games:game.current(games.index(self.last_game))
+        elif games[0][0].lower() in capture.HONKAI or len(games)==1:game.current(0)
+        label(body,'Для Honkai: Star Rail выберите StarRail.exe. Встроенный счётчик PulseFrames читает события DirectX до закрытия игры или нажатия «Стоп FPS». Журнал не создаётся.',DIM,10,wraplength=403,justify='left').pack(anchor='w')
+        elevated=tk.BooleanVar(value=False)
+        tk.Checkbutton(body,text='Запросить права Windows для PulseFrames',variable=elevated,bg=CARD,fg=FG,activebackground=CARD,activeforeground=FG,selectcolor=QUIET,font=('Segoe UI',10)).pack(anchor='w',pady=(12,3))
+        label(body,'Попробуйте обычный запуск. При ошибке 5 Windows может потребовать отдельное подтверждение для чтения событий. Оставьте основной Pulse PC с обычными правами.',WARN,10,wraplength=400,justify='left').pack(anchor='w')
+        def start():
+            idx=game.current()
+            if idx<0:
+                messagebox.showinfo('FPS','Выберите игру из списка.',parent=dlg);return
+            self.last_game=games[idx]
+            use_admin=elevated.get()
+            dlg.destroy()
+            if use_admin and not messagebox.askyesno('Подтверждение Windows','Разрешить отдельному счётчику PulseFrames.exe доступ к трассировке событий DirectX? Программа без цифровой подписи. Подтверждайте только для доверенной сборки. Основной Pulse PC останется с обычными правами.',parent=self.root,default='no'):return
+            try:job=capture.Capture(self.last_game,use_admin)
+            except Exception as exc:
+                self.fps_info='FPS · запуск отменён или недоступен.'
+                messagebox.showwarning('FPS',str(exc),parent=self.root);return
+            self.capture=job;self.fps_info=''
+            with self.s.lock:
+                self.s.frames=job
+                self.s.fps_note='Запускаю PulseFrames…'
+        row=tk.Frame(body,bg=CARD);row.pack(fill='x',pady=(15,0))
+        button(row,'Отмена',dlg.destroy).pack(side='left')
+        button(row,'Начать',start,True).pack(side='right')
+        dlg.grab_set();game.focus_set()
+    def fps_status(self,rate):
+        job=self.capture
+        if job:
+            code=job.result()
+            if code is not None:
+                self.reset_fps()
+                self.fps_info=('FPS · ' if not code else f'PulseFrames · код {code}. ')+capture.explanation(code)
+        running=bool(self.capture or self.s.fps_path)
+        self.fps_btn.config(text='Стоп FPS' if running else 'FPS · игра')
+        if running:
+            name=self.capture.name if self.capture else 'CSV'
+            note=self.s.fps_note or ('идёт измерение' if rate is not None else 'ожидаю кадры игры')
+            self.perf_note.config(text=f'FPS · {name} · {note}',fg=ACC if rate is not None else WARN)
+        else:self.perf_note.config(text=self.fps_info or 'Для FPS выберите игру или журнал PresentMon.',fg=WARN if self.fps_info else DIM)
+    def pick_fps(self):
+        if self.capture:
+            messagebox.showinfo('FPS','Сначала нажмите «Стоп FPS».',parent=self.root);return
+        if self.s.fps_path and messagebox.askyesno('FPS','Отключить выбранный журнал PresentMon?',parent=self.root):
+            self.reset_fps();return
+        p=filedialog.askopenfilename(parent=self.root,title='Выберите обновляемый CSV PresentMon для одной игры',filetypes=[('PresentMon CSV','*.csv')])
+        if not p:return
+        if p.startswith(('\\\\','//')) or Path(p).suffix.lower()!='.csv':
+            messagebox.showwarning('FPS','Нужен локальный файл CSV.',parent=self.root);return
+        self.reset_fps()
+        self.s.fps_path=Path(p)
+    def change_input(self,flag):
+        on=self.toggles[flag][1].get()
+        if not on:
+            self.s.enable(flag,False);return
+        msg=('Управление громкостью, воспроизведением и треками.' if flag==MEDIA else
+             'Перемещение мыши, клики, прокрутка, переключение окон, снимок экрана и блокировка ПК. Клики могут менять или удалять данные.')
+        if self.s.funnel_site:msg+=' Активен публичный режим Funnel.'
+        msg+='\n\nЭти команды выполняются сразу, даже в тестовом режиме питания. Доступ без таймера, до отключения, блокировки ПК или переподключения агента. Разрешить управление с привязанных часов?'
+        if self.netready and messagebox.askyesno('Включить без таймера?',msg,default='no',parent=self.root):
+            if self.netready and self.s.pending=='-':self.s.enable(flag,True)
+        self.toggles[flag][1].set(bool(self.s.access()&flag))
     def mode_text(self):
         if self.s.funnel_site:
             self.mode_note.config(text='Публичный HTTPS · доступ по ключам. Можно включить свой VPN.',fg=WARN)
@@ -153,7 +265,7 @@ class App:
         if public and not self.netready:
             self.public.set(old);return
         if public:
-            prompt=('Funnel сделает адрес '+str(self.s.site)+'/p доступным из интернета. '
+            prompt=('Funnel сделает адрес '+str(self.s.site)+' (пути /p и /v) доступным из интернета. '
                     'Температуры защищены ключом телефона, команды дополнительно требуют подписи часов. '
                     'Ссылка привязки и файл часов останутся закрыты.\n\n'
                     'При первом запуске Tailscale может запросить изменение политики сети. '
@@ -190,8 +302,8 @@ class App:
             self.autostart.set(False);return
         if on:
             if not messagebox.askokcancel('Автозапуск Pulse PC',
-                ('Ярлык Pulse PC 1.2 будет заменён. Разрешение на питание потребуется сохранить заново.\n\n' if self.legacy else '')+
-                'После входа в Windows Pulse PC запустится свёрнутым и подключится в выбранном режиме. Если включён Funnel, адрес станет доступен из интернета. Программа сохранит копию в %LOCALAPPDATA%\\PulsePC\\app-1.3 и создаст ярлык в вашей папке автозагрузки.\n\nВ Libre Hardware Monitor включите Options → Run On Windows Startup и Log Sensors.',parent=self.root):
+                ('Ярлык предыдущей версии Pulse PC будет заменён. Разрешение на питание потребуется сохранить заново.\n\n' if self.legacy else '')+
+                'После входа в Windows Pulse PC запустится свёрнутым и подключится в выбранном режиме. Если включён Funnel, адрес станет доступен из интернета. Программа сохранит копию в %LOCALAPPDATA%\\PulsePC\\app-2.0-beta4 и создаст ярлык в вашей папке автозагрузки.\n\nВ Libre Hardware Monitor включите Options → Run On Windows Startup и Log Sensors.',parent=self.root):
                 self.autostart.set(False);return
         elif self.keep.get() and not messagebox.askokcancel('Отключить автозапуск?',
             'Запомненное разрешение на команды питания тоже будет снято.',parent=self.root):
@@ -256,7 +368,8 @@ class App:
             '2. В Libre Hardware Monitor включите Options → Log Sensors и Logging Interval → 5s. Кнопкой «Папка LHM» выберите папку с LibreHardwareMonitor.exe.\n\n'
             '3. Покажите QR-код и откройте ссылку на телефоне. Скачайте файл часов и следуйте указаниям. В FMC Companion нужен заголовок X-Pulse-Key.\n\n'
             '4. Для другого VPN на телефоне после привязки включите «Без Tailscale на телефоне · Funnel» и подтвердите настройку. Отключите Tailscale на Android. Проверьте температуры в своём VPN.\n\n'
-            '5. Проверьте команды в тестовом режиме. В разделе 03 включите автозапуск и при желании сохраните разрешение на питание. В Libre Hardware Monitor включите Options → Run On Windows Startup.',parent=self.root)
+            '5. При обновлении установите новый файл часов через «Файл». На часах откройте «Пульт». Для управления в разделе «Пульт с часов» на ПК дайте нужное разрешение до конца сеанса. Ввод действует сразу, даже при проверке питания.\n\n'
+            '6. Проверьте питание в тестовом режиме. В разделе 03 включите автозапуск и при желании сохраните разрешение на питание. В Libre Hardware Monitor включите Options → Run On Windows Startup.',parent=self.root)
     def change(self):
         enable=self.live.get()
         if not enable and self.keep.get():
@@ -269,6 +382,7 @@ class App:
         self.restore_once=False
         self.s.set_live(enable)
     def connect(self):
+        self.s.reset_controls()
         if self.tunnel:self.tunnel.stop()
         self.netready=False
         self.deadline=time.monotonic()+50
@@ -281,6 +395,7 @@ class App:
     def allow_url(self):
         webbrowser.open(self.url)
     def network_error(self,text):
+        self.s.reset_controls()
         self.netready=False;self.deadline=None
         if self.tunnel:self.tunnel.stop()
         if (self.autostart.get() or (self.s.funnel_site and self.retry.failures<3)) and not self.allow.winfo_manager():
@@ -381,6 +496,19 @@ class App:
             seen=s.now()-s.last_seen<15
             self.link.config(text='●  Часы на связи' if seen else 'Ожидание часов',fg=ACC if seen else DIM)
             active=s.pending!='-'
+            cpu,gpu,ram,vram,bat,vol,fps=s.metrics()
+            def value(v):return '—' if v is None else str(v)+'%'
+            self.metrics.config(text=f'CPU {value(cpu)}    GPU {value(gpu)}    RAM {value(ram)}    VRAM {value(vram)}    FPS {fps if fps is not None else "—"}')
+            notes=[]
+            for flag,(item,var) in self.toggles.items():
+                allowed=bool(s.access()&flag)
+                item.configure(state='normal' if allowed or (self.netready and not active) else 'disabled')
+                var.set(allowed)
+                if allowed:
+                    notes.append('Звук включён' if flag==MEDIA else 'Ввод включён')
+            self.control_note.config(text='  ·  '.join(notes+([s.last_action] if s.last_action else [])) if notes else
+                'Без таймера. Отключается при блокировке ПК или снятии галочки.',fg=WARN if notes else DIM)
+            self.fps_status(fps)
             if active and not self.alerted:
                 self.root.deiconify()
                 self.root.lift()
@@ -401,7 +529,7 @@ class App:
             self.keep_box.config(state='normal' if self.startup and can_keep and not active else 'disabled')
             hint=self.start_error
             if not hint and not self.startup:hint='Для автозапуска нужны постоянные ключи и PulsePC.exe.'
-            if not hint and self.legacy:hint='Сейчас при входе запускается старая версия 1.2.'
+            if not hint and self.legacy:hint='Сейчас при входе запускается предыдущая версия.'
             if not hint and not self.autostart.get():hint='Можно включить автозапуск в тестовом режиме.'
             if not hint and data==NONE and time.monotonic()-self.started>35:hint='Проверьте запуск LHM и запись журнала датчиков.'
             if not hint:hint='В LHM включите Options → Run On Windows Startup.'
@@ -413,6 +541,7 @@ class App:
             s.tick(power)
         self.tick_id=self.root.after(200,self.refresh)
     def close(self):
+        self.reset_fps()
         self.s.close();self.stop.set()
         if self.tunnel:self.tunnel.stop()
         if self.tick_id:self.root.after_cancel(self.tick_id)
@@ -425,6 +554,11 @@ def main():
     root=tk.Tk();root.withdraw()
     if test:
         import tempfile
+        capture.self_test()
+        import psutil
+        from pycaw.pycaw import AudioUtilities
+        if not psutil.virtual_memory().total or not hasattr(AudioUtilities,'GetSpeakers'):
+            raise RuntimeError('Performance dependencies')
         s=State(secrets.token_bytes(32),'TEST-ONLY')
         s.configure('demo.test.ts.net')
         with tempfile.TemporaryDirectory() as td:
@@ -455,6 +589,8 @@ def main():
             request=io.BytesIO(b'GET /p HTTP/1.1\r\nHost: test.host\r\nX-Pulse-Key: TEST-ONLY\r\n\r\n')
             result,body=dispatch(endpoint,SimpleNamespace(recv=request.read,settimeout=lambda _:None))
             if result!=200 or len(body)!=71:raise RuntimeError('Funnel API')
+            if len(s.status(True))!=87:raise RuntimeError('P2 record')
+            if s.access() or s.executor:raise RuntimeError('Unexpected permissions')
             setup.set_funnel(s,False)
             app.close()
             setup.disable()
@@ -477,7 +613,9 @@ def main():
         server=Local(s)
     except OSError:
         messagebox.showerror('Pulse PC','Порт 17452 занят. Проверьте, не запущена ли ещё одна копия Pulse PC.');return
+    s.executor=execute
     app=App(root,s,startup)
+    threading.Thread(target=monitor,args=(s,app.stop),daemon=True).start()
     threading.Thread(target=server.serve_forever,daemon=True).start()
     threading.Thread(target=poll,args=(s,app.stop),daemon=True).start()
     if ARG in sys.argv and app.autostart.get():root.iconify()
