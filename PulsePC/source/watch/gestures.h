@@ -1,159 +1,122 @@
-// Stream only relative movement. Coalesce while FMC serializes requests on Android.
-// Actions wait for movement acknowledgements, expire quickly and are never retried.
-static void drain_motion(u32 now){
-    if(point_pending){
-        if(page!=PAD||!point_mode||!(flags&2)||status!=OK||paused||pending!='-'||now-point_at>=1500){
-            point_pending=0;queued=0;return;
+// Watch navigation and actions.
+
+
+static _Bool inside(Event e,int x,int y,int w,int h){
+    return e.x>=x&&e.y>=y&&e.x<x+w&&e.y<y+h;
+}
+static void begin_code(void){
+    reset_selection();editing=1;code_len=0;connected=waiting=0;
+    crypto_wipe(code,sizeof(code));navigate(HOME);
+}
+static void enter_code(Event e,u32 now){
+    if(e.kind!=DOWN)return;
+    for(int i=0;i<16;i++){
+        if(code_len<32&&inside(e,82+(i%4)*77,125+(i/4)*55,71,49)){
+            if(code_len&1)code[code_len/2]|=i;
+            else code[code_len/2]=i<<4;
+            code_len++;dirty=1;return;
         }
-        if(waiting||flights||finger)return;
-        if(now-updated>=4200){due=now;return;}
-        point_pending=0;send_motion(target_x,target_y,now);return;
     }
-    if(waiting||flights>=2||(!unsent_x&&!unsent_y))return;
-    if(now-move_age>480||page!=PAD||!(flags&2)||status!=OK||pending!='-'||paused){
-        unsent_x=unsent_y=0;queued=0;return;
+    if(inside(e,103,354,94,53)&&code_len){
+        code_len--;
+        if(code_len&1)code[code_len/2]&=240;else code[code_len/2]=0;
+        dirty=1;
     }
-    if(now-updated>=4200){due=now;return;}
-    // On slow serial links keep a fresh delta locally instead of filling the phone's queue.
-    if(flights&&(use_swipe()||elapsed_ms>=320||
-        (elapsed_ms>80&&now-flight_times[0]<elapsed_ms-48)))return;
-    if(finger&&now-last_move<36)return;
-    int x=unsent_x,y=unsent_y;
-    unsent_x=unsent_y=0;last_move=now;
-    if(legacy_pad)send_cmd('m',x,y,now);
-    else send_motion(x,y,now);
-}
-static void command(byte op,int x,int y,u32 now){
-    if(status!=OK||pending!='-'||selected||paused)return;
-    if(page==MEDIA?!(flags&1):!(flags&2))return;
-    if((op=='m'||op=='g'||op=='w')&&!x&&!y)return;
-    if(op=='m'){
-        if(queued)return;
-        if(now-move_age>480)unsent_x=unsent_y=0;
-        unsent_x=limit(unsent_x+x,1024);unsent_y=limit(unsent_y+y,1024);
-        move_age=now;drain_motion(now);return;
+    if(code_len==32&&inside(e,205,354,155,53)){
+        crypto_blake2b(record.key,32,code,16);
+        crypto_wipe(code,16);code_len=0;editing=0;has_key=fresh=1;
+        fail(WAIT,now);due=now;
     }
-    if(page==PAD&&point_mode&&(point_pending||flights))return;
-    if(waiting||flights||unsent_x||unsent_y){
-        if(op=='w'&&queued=='w')queued_y=limit(queued_y+y,5);
-        else if(queued=='l'&&op=='l')op='b';
-        else if(!queued){queued_x=x;queued_y=y;}
-        else return;
-        queued=op;queued_at=now;return;
-    }
-    if(now-updated>=5500){due=now;return;}
-    send_cmd(op,x,y,now);
 }
-static void flush_queue(u32 now){
-    drain_motion(now);
-    if(waiting||flights||point_pending||unsent_x||unsent_y||!queued)return;
-    int x=queued_x,y=queued_y;
-    byte op=queued;queued=0;queued_x=queued_y=0;
-    if(now-queued_at<850)command(op,x,y,now);
-}
-static void aim(int x,int y){
-    x=x<68?68:x>398?398:x;y=y<126?126:y>270?270:y;
-    target_x=(x-68)*10000/330;target_y=(y-126)*10000/144;have_point=1;
-}
-static void pad_motion(Event e,u32 now){
-    if(point_mode){
-        aim(e.x,e.y);
-        if(now-last_paint>=60){dirty=1;last_paint=now;}
-        if(e.kind==UP){
-            stop_finger();dirty=1;
-            if((flags&2)&&!queued){
-                point_pending=1;point_at=now;drain_motion(now);
-            }
+static void touch(Event e,u32 now){
+    if(editing){enter_code(e,now);return;}
+    if(status!=OK){
+        if(!waiting&&e.kind==DOWN){
+            if(inside(e,124,345,218,54))begin_code();
+            else if(inside(e,76,272,314,58)){fail(WAIT,now);due=now;}
         }
         return;
     }
-    int dx=e.x-last_x,dy=e.y-last_y;
-    if(!moving&&abs_i(e.x-press_x)+abs_i(e.y-press_y)>5){
-        moving=1;dragging=now-pressed_at>=450 && (stream||now-pressed_at>=850);
-    }
-    if(moving){
-        if(!dragging){
-            // Freeze the mode at DOWN so an ACK cannot split one swipe across modes.
-            if(!batch_gesture)command('m',limit(dx*2,1024),limit(dy*2,1024),now);
-            else if(e.kind==UP)command('m',limit((e.x-press_x)*2,1024),limit((e.y-press_y)*2,1024),now);
+    if(holding){
+        if((e.kind==MOVE||e.kind==UP)&&!inside(e,78,232,310,78)){reset_selection();return;}
+        if(e.kind==UP){
+            byte op=selected;reset_selection();
+            if(op&&!waiting&&now-hold_start>=1500&&now-hold_start<5000)send_request(op,now);
         }
-        last_x=e.x;last_y=e.y;
-        if(now-last_paint>=100){last_paint=now;dirty=1;}
+        return;
     }
-    if(e.kind!=UP)return;
-    if(!moving)command(now-pressed_at>=550?'j':'l',0,0,now);
-    else if(dragging)command('g',limit((e.x-press_x)*2,1024),limit((e.y-press_y)*2,1024),now);
-    stop_finger();drain_motion(now);dirty=1;
-}
-static void remote_touch(Event e,u32 now){
-    if(e.kind==CROWN && e.delta){
-        if(page==MEDIA)command(e.delta>0?'+':'-',0,0,now);
-        else if(page==PAD)command('w',0,limit(e.delta,5),now);
+    if(pending!='-'){
+        if(e.kind==DOWN&&inside(e,81,304,304,70)&&!what)send_request('c',now);
+        return;
+    }
+    if(selected){
+        if(e.kind==DOWN&&inside(e,78,232,310,78)&&now-chosen>=350){
+            if(now-updated>=9000){reset_selection();due=now;return;}
+            holding=1;hold_start=now;progress=0;dirty=1;
+        }else if(e.kind==DOWN&&inside(e,108,337,250,59))reset_selection();
+        return;
+    }
+    if(e.kind==CROWN&&e.delta&&!waiting){
+        if(page==MEDIA&&(flags&1))send_request(e.delta>0?'+':'-',now);
+        if(page==APPS&&!confirm_app){
+            if(e.delta>0&&(shown+1)*3<total){want=shown+1;due=now;}
+            if(e.delta<0&&shown){want=shown-1;due=now;}
+        }
         return;
     }
     if(e.kind==DOWN){
-        stop_finger();
-        batch_gesture=use_swipe();
-        press_x=last_x=e.x;press_y=last_y=e.y;pressed_at=now;last_move=now-36;finger=1;
-        if(page==PAD&&point_mode&&inside(e,47,116,372,165)){
-            point_pending=0;aim(e.x,e.y);dirty=1;
+        press_x=e.x;press_y=e.y;pressed_at=now;pressed=1;dirty=1;return;
+    }
+    if(e.kind!=UP||!pressed)return;
+    pressed=0;dirty=1;
+    if(abs_i(e.x-press_x)+abs_i(e.y-press_y)>30)return;
+    if(page==HOME){
+        if(inside(e,62,282,342,59)){navigate(MENU);return;}
+        if(waiting)return;
+        if(inside(e,100,353,128,50))selected='s';
+        if(inside(e,237,353,128,50))selected='r';
+        chosen=now;return;
+    }
+    if(page==APPS&&confirm_app){
+        if(inside(e,117,328,232,54))reset_selection();
+        else if(inside(e,80,244,306,65)&&!waiting&&now-chosen>=250){
+            if(now-updated>=5500){reset_selection();due=now;return;}
+            slot=chosen_slot;reset_selection();send_request('o',now);
         }
-        if(page!=PAD)dirty=1;
         return;
     }
-    if(!finger||!(e.kind==UP||e.kind==MOVE))return;
-    Event start={DOWN,0,press_x,press_y,0};
-    if(page==PAD&&inside(start,47,116,372,165)){
-        pad_motion(e,now);return;
-    }
-    if(e.kind!=UP)return;
-    stop_finger();dirty=1;
-    if(abs_i(e.x-press_x)+abs_i(e.y-press_y)>32)return;
     if(inside(e,128,372,210,48)){navigate(page==MENU?HOME:MENU);return;}
-    if(page==CHECK){
-        if(checks>=CHECK_DONE){
-            if(inside(e,80,266,148,45))force_swipe=0;
-            if(inside(e,238,266,148,45))force_swipe=1;
-            if(inside(e,114,319,238,45)&&!waiting&&!flights){checks=0;due=now;}
-        }
-        return;
-    }
     if(page==MENU){
-        if(inside(e,232,49,121,48)){navigate(CHECK);due=now;return;}
-        if(inside(e,61,105,166,107))navigate(PERF);
-        if(inside(e,239,105,166,107))navigate(PAD);
-        if(inside(e,61,224,166,107))navigate(MEDIA);
-        if(inside(e,239,224,166,107))navigate(WIN);
-        if(page!=PAD||now-updated>1800)due=now;
-        else due=updated+3700;
-        return;
+        for(int i=0;i<4;i++)if(inside(e,i%2?239:59,i<2?92:229,168,124)){
+            navigate(PERF+i);due=now;return;
+        }
     }
+    if(waiting)return;
     byte op=0;
-    if(page==PAD){
-        if(inside(e,104,35,258,45)){
-            if(!flights&&!point_pending&&!queued&&!what){
-                point_mode=e.x>=237;have_point=0;elapsed_ms=0;unsent_x=unsent_y=0;
-            }
+    if(page==APPS&&(flags&4)){
+        if(inside(e,86,307,76,51)&&shown){want=shown-1;due=now;return;}
+        if(inside(e,304,307,76,51)&&(shown+1)*3<total){want=shown+1;due=now;return;}
+        for(int i=0;i<3&&3*shown+i<total;i++)if(inside(e,59,106+65*i,348,57)){
+            if(now-updated>=4800){due=now;return;}
+            chosen_slot=i;chosen=now;confirm_app=1;
+            for(int j=0;j<33;j++)confirm_name[j]=labels[i][j];
             return;
         }
-        if(inside(e,60,295,111,58))op='l';
-        if(inside(e,179,295,108,58))op='b';
-        if(inside(e,295,295,111,58))op='j';
-    }else if(page==MEDIA){
+    }else if(page==MEDIA&&(flags&1)){
         if(inside(e,48,205,102,71))op='p';
         if(inside(e,161,205,144,71))op='t';
         if(inside(e,316,205,102,71))op='n';
         if(inside(e,63,290,92,60))op='-';
         if(inside(e,166,290,134,60))op='u';
         if(inside(e,311,290,92,60))op='+';
-    }else if(page==WIN){
+    }else if(page==WIN&&(flags&2)){
         if(inside(e,64,124,163,66))op='a';
         if(inside(e,239,124,163,66))op='d';
         if(inside(e,44,202,183,66))op='h';
         if(inside(e,239,202,183,66))op='k';
         if(inside(e,63,280,164,66))op='f';
-        if(inside(e,239,280,164,66)&&inside(start,239,280,164,66)&&now-pressed_at>=1500&&now-pressed_at<5000)op='z';
+        if(inside(e,239,280,164,66)&&press_x>=239&&press_y>=280&&now-pressed_at>=1500&&now-pressed_at<5000)op='z';
     }
-    if(op)command(op,0,0,now);
+    if(op)send_request(op,now);
 }
 
