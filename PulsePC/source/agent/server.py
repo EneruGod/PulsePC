@@ -16,11 +16,11 @@ code{overflow-wrap:anywhere;color:#90dafe}small{color:#b4cad3}b{color:#81d5ff}</
 <small>Только для вашего ПК. Ссылка действует 5 минут после создания. Не пересылайте эту страницу и файл.</small>
 <section><b>1 · Установите приложение</b>
 <a href="PATH/app" download="pulse-pc.wp2app">Скачать для часов</a>
-В FMC Companion откройте «Приложения» → «Установленные» → «+». Выберите загруженный файл. Откройте pulse-pc на часах.</section>
+В FMC Companion дождитесь «App Loader найден» на вкладке «Часы». Откройте «Приложения» → «Установлено», выйдите из режима редактирования и нажмите «+». Выберите загруженный файл. Откройте pulse-pc на часах.</section>
 <section><b>2 · Разрешите доступ</b><p>На телефоне откройте карточку pulse-pc. Включите доступ к <code>HOSTNAME</code>. В разделе Headers добавьте заголовок с именем <code>X-Pulse-Key</code>.</p>
 <small>Значение заголовка</small><br><code id="key">SECRET</code>
 <button id="copy">Скопировать значение</button>
-Сохраните заголовок без кавычек, пробелов и слова Bearer. Вернитесь на часы.</section>
+Сохраните заголовок без кавычек, пробелов и слова Bearer. На ПК откройте «Связь» и создайте код часов. Введите его прямо на часах. Не передавайте этот код на телефон.</section>
 <small>Сначала проверьте таймер в тестовом режиме. После настройки закройте страницу и удалите скачанный файл с телефона.</small>
 <script>document.getElementById('copy').onclick=async function(){try{
 await navigator.clipboard.writeText(document.getElementById('key').textContent);this.textContent='Скопировано';
@@ -63,19 +63,17 @@ class Handler(BaseHTTPRequestHandler):
                         output=(200,state.package,'application/octet-stream',True)
             if output:return self.reply(*output)
             return self.reply(404)
-        if self.path not in ('/p','/v'):return self.reply(404)
-        v2=self.path=='/v'
+        if self.path!='/e':return self.reply(404)
         if len(self.headers.get_all('X-Pulse-Key',[]))!=1:return self.reply(401)
         length=self.headers.get('Content-Length','0')
-        expected=(65 if v2 else 57) if self.command=='POST' else 0
-        if v2 and self.command=='POST' and length=='35':expected=35
+        expected=56 if self.command=='POST' else 0
         if length!=str(expected):return self.reply(400)
         body=self.rfile.read(expected)
         if len(body)!=expected:return self.reply(400)
         with state.lock:
             if state.funnel_site:return self.reply(404)
-            code,resp=state.request(self.command,self.headers['X-Pulse-Key'],body,v2)
-        self.reply(code,resp)
+            code,resp=state.request(self.command,self.headers['X-Pulse-Key'],body)
+        self.reply(code,resp,'application/octet-stream')
     do_GET=route
     do_POST=route
 

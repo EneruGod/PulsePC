@@ -35,7 +35,7 @@ def write_atomic(path,data):
     finally:temp.unlink(missing_ok=True)
 
 def signature(state,site):
-    context=b'PulsePC:allow-power:v1\0'+state.header.encode('ascii')+b'\0'+site.encode('ascii')
+    context=b'PulsePC:allow-power:v2\0'+state.header.encode('ascii')+b'\0'+site.encode('ascii')+b'\0'+(state.channel_key or b'')
     if state.funnel_site:context+=b'\0funnel'
     return hmac.digest(state.key,context,'sha256').hex().encode('ascii')
 
@@ -51,8 +51,8 @@ class Startup:
         self.link=self.folder/'Pulse PC.lnk'
         self.grant=self.home/'remember-power.dat'
         self.mode=self.home/'funnel.dat'
-        self.target=self.home/'app-2.0-beta4'/'PulsePC.exe'
-        self.previous=self.home/'app-2.0-beta3'/'PulsePC.exe'
+        self.target=self.home/'app-2.0-stable'/'PulsePC.exe'
+        self.previous=self.home/'app-2.0-beta5.1'/'PulsePC.exe'
 
     def registered(self,target=None):
         if not self.link.is_file():return False
@@ -64,7 +64,7 @@ class Startup:
 
     def owned(self):
         return self.registered() or self.registered(self.previous) or any(
-            self.registered(self.home/v/'PulsePC.exe') for v in ('app-1.2','app-1.3','app-2.0','app-2.0-beta2'))
+            self.registered(self.home/v/'PulsePC.exe') for v in ('app-1.2','app-1.3','app-2.0','app-2.0-beta2','app-2.0-beta3','app-2.0-beta4','app-2.0-beta5'))
 
     def enabled(self):
         return self.registered() and self.target.is_file()
@@ -82,7 +82,7 @@ class Startup:
             if content[:2]!=b'MZ':raise ValueError('Не удалось проверить файл PulsePC.exe.')
             write_atomic(self.target,content)
             if self.target.read_bytes()!=content:raise OSError('Ошибка проверки копии Pulse PC.')
-            for rel in ('START.html','guide/main.png','guide/confirm.png','guide/count.png','guide/perf.png','guide/menu.png','guide/pad.png','guide/media.png','guide/windows.png','guide/link.png','guide/point.png','guide/swipe.png'):
+            for rel in ('START.html','guide/main.png','guide/confirm.png','guide/count.png','guide/perf.png','guide/menu.png','guide/media.png','guide/windows.png','guide/apps.png','guide/pair.png','guide/launch.png'):
                 src=exe.parent/rel
                 if src.is_file():write_atomic(self.target.parent/rel,src.read_bytes())
         self.folder.mkdir(exist_ok=True,parents=True)
@@ -129,14 +129,14 @@ class Startup:
         return None
 
     def remember(self,state):
-        if not self.enabled() or not state.site or state.closed or (state.funnel_site and state.funnel_site!=state.site):
+        if not state.channel_key or not self.enabled() or not state.site or state.closed or (state.funnel_site and state.funnel_site!=state.site):
             raise ValueError('Сначала включите автозапуск и подключите Tailscale.')
         write_atomic(self.grant,signature(state,state.site))
         if not self.allowed(state):raise OSError('Не удалось проверить разрешение.')
 
     def allowed(self,state):
         try:
-            if not state.site or state.closed or not self.enabled():return False
+            if not state.channel_key or not state.site or state.closed or not self.enabled():return False
             if self.grant.stat().st_size!=64:return False
             return hmac.compare_digest(self.grant.read_bytes(),signature(state,state.site))
         except Exception:return False
