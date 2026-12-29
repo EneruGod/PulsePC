@@ -1,12 +1,12 @@
 """Pulse PC. Local protocol, WP2A personalisation and operation state."""
-import base64, hashlib, hmac, math, re, secrets, struct, threading, time, zlib
+import base64, math, re, secrets, struct, threading, time, zlib
 from pathlib import Path
-from controls import permission,NAMES,MEDIA,DESKTOP
+from controls import MEDIA,DESKTOP,APPS
+from channel import Channel
 
 PORT=17452
 SITE_PORT=8443
 MARK=b'PULSEPC_CFG_001\0'
-TTL=20
 DELAY=30
 def origin(name):
     name=name.lower().rstrip('.')
@@ -16,9 +16,9 @@ def origin(name):
     if len(url)+2>118:raise ValueError('Слишком длинное имя компьютера в Tailscale')
     return url
 
-def personalize(site,key):
-    url=(site+'/v').encode('ascii')
-    if len(url)>118 or len(key)!=32 or not any(key):raise ValueError('Неверные параметры')
+def personalize(site):
+    url=(site+'/e').encode('ascii')
+    if len(url)>118:raise ValueError('Неверные параметры')
     data=bytearray(Path(__file__).with_name('watch.tpl').read_bytes())
     size,count,crc,hcrc=struct.unpack_from('<I4xIII',data,36)
     if (data[:8]!=b'WP2A\x01\0\0\x01' or len(data)!=64+size+4*count or
@@ -26,7 +26,7 @@ def personalize(site,key):
         raise ValueError('Повреждён шаблон часов')
     offset=data.index(MARK)+len(MARK)
     if offset+152>size+64 or any(data[offset:offset+152]):raise ValueError('Ошибка шаблона')
-    data[offset:offset+152]=key+url.ljust(120,b'\0')
+    data[offset:offset+152]=bytes(32)+url.ljust(120,b'\0')
     struct.pack_into('<I',data,48,zlib.crc32(data[64:]))
     struct.pack_into('<I',data,52,zlib.crc32(data[:52]))
     return bytes(data)
@@ -43,9 +43,6 @@ def keys(folder):
         with file.open('xb') as f:f.write(blob)
     if len(secret)!=48:raise ValueError('Ключ повреждён')
     return secret[:32],base64.b32encode(secret[32:]).rstrip(b'=').decode()
-
-def token(key,data):
-    return hmac.digest(key,data,'sha256')[:16].hex().encode()
 
 def select_sensors(root):
     # Prefer CPU package / AMD control reading and the discrete GPU core.
@@ -80,7 +77,7 @@ def select_sensors(root):
     walk(root)
     return tuple(x for rank,x in pick)
 
-class State:
+class State(Channel):
     def __init__(self,key,header,now=time.monotonic):
         self.key=key
         self.header=header
@@ -98,8 +95,7 @@ class State:
         self.pending='-'
         self.deadline=0
         self.challenges={}
-        self.motion_nonce=None
-        self.motion_seq=0
+        self.init_channel()
         self.permissions=0
         self.executor=None
         self.last_action=''
@@ -112,7 +108,11 @@ class State:
         self.closed=False
     def enable(self,which,on):
         with self.lock:
-            if which not in (MEDIA,DESKTOP):raise ValueError('Неизвестный режим')
+            if which not in (MEDIA,DESKTOP,APPS):raise ValueError('Неизвестный режим')
+            if which==APPS:
+                self.approved=None
+                self.app_message=''
+                self.app_failed=False
             if on and not self.closed:self.permissions|=which
             else:self.permissions&=~which
             # During a countdown the only accepted command is cancel.
@@ -120,6 +120,9 @@ class State:
     def reset_controls(self):
         with self.lock:
             self.permissions=0
+            self.approved=None
+            self.app_message=''
+            self.app_failed=False
             if self.pending=='-':self.challenges.clear()
             self.last_action=''
     def access(self):
@@ -135,6 +138,7 @@ class State:
             self.last_seen=-1e9
             self.set_live(False)
             self.reset_controls()
+            self.sessions.clear()
             self.funnel_site=public_site
     def configure(self,name):
         with self.lock:
@@ -142,7 +146,7 @@ class State:
             site=origin(name)
             if self.funnel_site and self.funnel_site!=site:
                 raise ValueError('Адрес изменился. Отключите Funnel и повторите привязку.')
-            package=personalize(site,self.key)
+            package=personalize(site)
             if self.site and self.site!=site:
                 self.set_live(False)
                 self.reset_controls()
@@ -196,92 +200,3 @@ class State:
                     self.note='Windows не приняла команду. Проверьте права.'
     def remaining(self):
         return max(0,min(DELAY,math.ceil(self.deadline-self.now()))) if self.pending!='-' else 0
-    def status(self,v2=False):
-        now=self.now()
-        self.challenges={k:v for k,v in self.challenges.items() if 0<=now-v[0]<TTL}
-        if len(self.challenges)>=16:del self.challenges[next(iter(self.challenges))]
-        nonce=secrets.token_hex(12).encode()
-        self.challenges[nonce]=(now,v2)
-        t=''.join('---' if n is None else f'{n:03d}' for n in self.readings())
-        data=f"P1{t}{'L' if self.live else 'T'}{self.pending}{self.remaining():02d}".encode()+nonce
-        if v2:
-            self.motion_nonce=nonce
-            self.motion_seq=0
-            # 55 authenticated bytes, followed by a 32-byte ASCII tag.
-            *loads,fps=self.metrics()
-            pack=''.join('ff' if v is None else f'{min(254,max(0,int(v))):02x}' for v in loads)
-            pack+=('fff' if fps is None else f'{min(4094,max(0,int(fps))):03x}')+f'{self.access():x}'
-            data=b'P2'+data[2:]+pack.encode('ascii')
-        return data+token(self.key,data)
-    def _motion(self,body):
-        # Under state.lock and only after checking the phone credential.
-        if body[0:1] not in (b'M',b'P',b'T'):return 400,b''
-        if not hmac.compare_digest(hmac.digest(self.key,body[:19],'sha256')[:16],body[19:]):return 403,b''
-        raw,seq,x,y=struct.unpack('>12sHhh',body[1:19])
-        nonce=raw.hex().encode()
-        issued=self.challenges.get(nonce)
-        if (nonce!=self.motion_nonce or not issued or not issued[1] or
-                not 0<=self.now()-issued[0]<7 or seq<=self.motion_seq or self.pending!='-'):
-            return 409,b''
-        # A diagnostic measures the same compact round trip without requesting input.
-        if body[:1]==b'T':
-            if x or y:return 400,b''
-            self.motion_seq=seq
-            self.last_seen=self.now()
-            return 204,b''
-        op='q' if body[:1]==b'P' else 'm'
-        if permission(op,x,y)!=DESKTOP:return 400,b''
-        if not self.access()&DESKTOP or not self.executor:return 423,b''
-        self.motion_seq=seq
-        try:self.executor(op,x,y)
-        except (OSError,ValueError):
-            self.last_action='Windows отклонила движение'
-            return 422,b''
-        self.last_seen=self.now()
-        self.last_action=NAMES[op]
-        return 204,b''
-
-    def request(self,method,auth,body,v2=False):
-        with self.lock:
-            if self.closed:return 503,b''
-            if not hmac.compare_digest(auth.encode('utf8'),self.header.encode()):return 401,b''
-            if method=='GET' and not body:
-                self.last_seen=self.now()
-                return 200,self.status(v2)
-            if v2 and method=='POST' and len(body)==35:return self._motion(body)
-            fmt=rb'[a-z+\-][0-9a-f]{64}' if v2 else rb'[src][0-9a-f]{56}'
-            if method!='POST' or not re.fullmatch(fmt,body):return 400,b''
-            if not hmac.compare_digest(token(self.key,body[:-32]),body[-32:]):return 403,b''
-            issued=self.challenges.pop(body[1:25],None)
-            if issued is None or issued[1]!=v2 or not 0<=self.now()-issued[0]<TTL:return 409,b''
-            op=chr(body[0])
-            self.last_seen=self.now()
-            if v2:
-                x,y=struct.unpack('>hh',bytes.fromhex(body[25:33].decode('ascii')))
-                if op in 'src':
-                    if x or y:return 400,b''
-                else:
-                    if op=='q':return 400,b''
-                    flag=permission(op,x,y)
-                    if not flag:return 400,b''
-                    if self.pending!='-' or self.now()-issued[0]>=7:return 409,b''
-                    if not self.access()&flag or not self.executor:return 423,b''
-                    self.challenges.clear()
-                    try:self.executor(op,x,y)
-                    except (OSError,ValueError):
-                        self.last_action='Windows отклонила команду'
-                        return 422,b''
-                    self.last_action=NAMES[op]
-                    if op=='z':self.reset_controls()
-                    return 200,self.status(True)
-            if op=='c':
-                if self.pending=='-':return 409,b''
-                self.cancel()
-            elif self.pending!='-':return 409,b''
-            else:
-                self.challenges.clear()
-                self.pending=op
-                self.deadline=self.now()+DELAY
-                self.note='Запущен таймер с часов.'
-            return 200,self.status(v2)
-

@@ -1,4 +1,5 @@
 """Run the actual relocated Thumb binary against the FMC API and the PC handler."""
+from pathlib import Path
 import os,sys,struct,re,io,unittest
 from pathlib import Path
 src=Path(__file__).resolve().parents[1]
@@ -6,6 +7,12 @@ sdk=Path(os.environ['WP2_SDK'])
 sys.path[:0]=[str(src/'agent'),str(sdk/'src')]
 from wp2apps import package
 from core import State
+from channel import derive
+from controls import MEDIA,DESKTOP,APPS
+from programs import Program
+CODE=bytes(range(16))
+KEY=derive(CODE)
+STORED=struct.pack("<II",0x33505045,0)+KEY
 from server import Handler
 from unicorn import Uc,UC_ARCH_ARM,UC_MODE_THUMB,UC_MODE_MCLASS,UC_HOOK_CODE
 from unicorn.arm_const import *
@@ -28,7 +35,7 @@ class MemorySocket:
     def sendall(self,b):self.output.write(b)
     def makefile(self,*a):return self.input
 
-def http(state,path='/p',method='GET',auth='',body=b''):
+def http(state,path='/e',method='GET',auth='',body=b''):
     req=f'{method} {path} HTTP/1.1\r\nHost: test.host\r\nX-Pulse-Key: {auth}\r\nContent-Length: {len(body)}\r\n\r\n'.encode()+body
     sock=MemorySocket(req)
     Handler(sock,('127.0.0.1',8888),type('FakeServer',(),{'state':state}))
@@ -36,10 +43,12 @@ def http(state,path='/p',method='GET',auth='',body=b''):
     return int(headers.split()[1]),data
 
 class Watch:
-    def __init__(self,long=False,minor=1):
+    def __init__(self,long=False,minor=3,storage=STORED,save_error=False):
+        self.storage=storage;self.save_error=save_error;self.saves=0
         self.now=200
         self.state=State(bytes(range(32)),'phone-key',lambda:self.now/1000)
         self.state.configure(('pc' if not long else 'longhostname'*4)+'.tail123.ts.net.')
+        self.state.change_key(KEY)
         self.state.sample((52,68,39))
         pkg=package.parse(self.state.package)
         assert package.models(pkg.image)==['wp2']
@@ -50,8 +59,8 @@ class Watch:
             assert value<len(image)
             struct.pack_into('<I',image,offset,BASE+value)
         for addr,size in ((BASE,131072),(API,4096),(TRAP,4096),(STACK,8192)):u.mem_map(addr,size)
-        u.mem_write(BASE,bytes(image))
-        self.moves=False;self.owns_back=False
+        u.mem_write(BASE,bytes(image));u.mem_write(STACK,b'\xA5'*8192)
+        self.owns_back=False
         u.mem_write(API,struct.pack('<4H16I',1,minor,466,466,*(TRAP+1+i*4 for i in range(16))))
         u.mem_write(TRAP,b'\x70\x47\x00\xbf'*16)
         u.reg_write(UC_ARM_REG_SP,STACK+8192)
@@ -81,8 +90,8 @@ class Watch:
             assert arg[0]==1
             url=arg[2:2+arg[1]];body=arg[2+arg[1]:]
             method='POST';self.posts.append(body)
-        assert url.decode()==self.state.site+'/v'
-        code,response=http(self.state,'/v',method,self.auth,body)
+        assert url.decode()==self.state.site+'/e'
+        code,response=http(self.state,'/e',method,self.auth,body)
         a=b'R1A'+b[3:4]+b'\0'
         count=1+int(bool(response))
         self.inbox.append(a+bytes([0,count])+struct.pack('<HH',code,len(response)))
@@ -128,11 +137,20 @@ class Watch:
                 buf=self.inbox.pop(0)
                 assert len(buf)<=b
                 u.mem_write(a,buf);result=len(buf)
+        elif op==9:
+            if len(self.storage)>b:result=-1
+            else:
+                if self.storage:u.mem_write(a,self.storage)
+                result=len(self.storage)
+        elif op==10:
+            if self.save_error:result=-5
+            else:
+                self.storage=bytes(u.mem_read(a,b));self.saves+=1
         elif op==14:
             msg=bytes(u.mem_read(a,b));assert msg[:-1]==bytes([32,1,0,0])
-            self.moves=bool(msg[-1])
+            raise AssertionError("Unexpected event subscription")
         elif op==15:self.owns_back=bool(a)
-        elif op==9:
+        elif op==6:
             self.stopped=True;self.exited=True;u.emu_stop();return
         else:raise AssertionError(op)
         u.reg_write(UC_ARM_REG_R0,result)
@@ -147,6 +165,7 @@ class Watch:
         self.uc.emu_start(self.pc|1,0,count=2000000)
         assert self.stopped,'watch busy loop'
         self.pc=self.uc.reg_read(UC_ARM_REG_PC)
+        self.water=8192-next((i for i,x in enumerate(self.uc.mem_read(STACK,8192)) if x!=165),8192)
     def tap(self,x,y):
         self.run(20,(1,x,y));self.run(50,(2,x,y))
     def confirm(self,duration=1600):
@@ -155,53 +174,123 @@ class Watch:
         if 'SHOTS' in os.environ:
             self.screen.save(Path(os.environ['SHOTS'])/(name+'.png'))
 
+
+
 class Integration(unittest.TestCase):
-    def test_shutdown_cancel(self):
+    def enter(self,w,code=CODE):
+        for c in code.hex():
+            n=int(c,16)
+            w.tap(115+n%4*77,147+n//4*55)
+        w.tap(270,380)
+    def watch(self,**kw):
+        w=Watch(**kw);s=w.state
+        s.performance=(35,67,48,62,90,54,60);s.perf_time=s.now()
+        s.set_programs([Program(n,'demo'+str(i),'0'*64) for i,n in enumerate(
+            ('Блокнот','Telegram','Музыка','VS Code','Firefox','Discord','Steam'))])
+        for f in (MEDIA,DESKTOP,APPS):s.enable(f,True)
+        self.calls=[]
+        s.launcher=self.calls.append;s.executor=self.calls.append
+        w.tap(233,310)
+        return w
+    def test_pair_and_reopen(self):
+        w=Watch(storage=b'')
+        self.assertIn('КОД С ПК',w.labels)
+        w.snap('pair')
+        self.enter(w)
+        self.assertIn('ТЕСТ  /  E2E',w.labels)
+        self.assertEqual(w.saves,1)
+        self.assertEqual(w.storage[8:],KEY)
+        for _ in range(3):w.run(5200)
+        self.assertEqual(w.saves,1)
+        w2=Watch(storage=w.storage)
+        self.assertEqual(w2.storage[4:8],struct.pack('<I',2))
+        self.assertLess(max(w.water,w2.water),4096)
+        print('Stack high water',max(w.water,w2.water))
+    def test_wrong_code_and_readonly(self):
+        w=Watch(storage=b'')
+        self.enter(w,bytes(16))
+        self.assertFalse(w.posts or w.saves)
+        w.tap(233,373);self.enter(w)
+        self.assertEqual(w.saves,1)
+        w=Watch(save_error=True)
+        self.assertFalse(w.posts or w.saves)
+    def test_main_and_power(self):
         w=Watch()
-        self.assertIn('ТЕСТОВЫЙ РЕЖИМ',w.labels)
         w.snap('main')
-        w.tap(130,320);w.snap('confirm')
-        w.confirm(400);self.assertFalse(w.posts)
-        w.tap(130,320);w.confirm()
-        self.assertEqual(w.state.pending,'s');self.assertIn('ОТМЕНИТЬ',w.labels)
+        w.tap(150,376);w.snap('confirm')
+        w.confirm(400)
+        self.assertEqual(w.state.pending,'-')
+        w.tap(150,376);w.confirm()
+        self.assertEqual(w.state.pending,'s')
         w.snap('count')
-        self.assertEqual(http(w.state,'/v','POST',w.auth,w.posts[0])[0],409)
         w.run(2010);w.tap(230,340)
         self.assertEqual(w.state.pending,'-')
+    def test_unchanged_frame_updates_challenge(self):
+        w=Watch()
+        frames=w.frames
+        w.run(5050)
+        self.assertEqual(w.frames,frames)
         self.assertEqual(len(w.posts),2)
-        w.run(1,(4,0,0));self.assertTrue(w.exited)
-        print('Stack at API calls:',w.used,'bytes')
-    def test_restart_long_url(self):
-        w=Watch(True);w.state.set_live(True);w.run(5200)
-        self.assertIn('ПК В СЕТИ',w.labels)
-        w.tap(314,318);w.confirm()
-        self.assertEqual(w.state.pending,'r')
-        did=[];w.run(29990);w.state.tick(did.append)
-        self.assertEqual(did,[])
-        w.run(50);w.state.tick(did.append)
-        self.assertEqual(did,['r'])
-    def test_disconnect_and_pause(self):
-        w=Watch();w.tap(125,315);w.run(500,(1,235,260));w.run(200,(5,0,0))
-        w.run(1800,(6,0,0));w.run(20,(2,235,260))
-        self.assertFalse(w.posts)
-        w.reply=False;w.run(5100);w.run(8600)
-        self.assertIn('Откройте FMC',w.labels);w.snap('offline')
-        w.tap(120,320);self.assertFalse(w.posts)
-        w.reply=True;w.auth='bad';w.run(4100)
-        self.assertIn('Ключ в FMC',w.labels)
-        w.auth='phone-key';w.run(4100)
-        self.assertIn('ТЕСТОВЫЙ РЕЖИМ',w.labels)
-    def test_incomplete_packets(self):
-        w=Watch();w.reply=False;w.run(5100)
-        w.inbox.extend([b'R1A',b'R1A'+bytes(124),b'?'])
-        w.run(100);w.run(8500)
-        self.assertFalse(w.posts)
-    def test_qr_page(self):
-        w=Watch();p=w.state.pairing().removeprefix(w.state.site)
-        self.assertEqual(http(w.state,p+'/app')[1],w.state.package)
-        self.assertIn(b'phone-key',http(w.state,p)[1])
-        self.assertEqual(http(w.state,'/setup/not-a-request')[0],404)
-        w.now+=310000
-        self.assertEqual(http(w.state,p)[0],404)
-if __name__=='__main__':unittest.main(verbosity=2)
+        w.state.sample((53,68,39))
+        w.run(5050)
+        self.assertGreater(w.frames,frames)
+        w.state.set_live(True)
+        w.run(5050)
+        self.assertIn('ПИТАНИЕ  /  E2E',w.labels)
+        w.state.set_live(False)
+        w.run(5050)
+        self.assertIn('ТЕСТ  /  E2E',w.labels)
+        w.tap(233,310);w.tap(140,275)
+        w.state.enable(MEDIA,True);log=[];w.state.executor=log.append
+        w.run(1600)
+        for _ in range(5):w.run(1600)
+        w.tap(234,242)
+        self.assertEqual(log,['t'])
+    def test_screens(self):
+        w=self.watch()
+        w.snap('menu')
+        for x,y,name in [(140,145,'perf'),(140,275,'media'),(322,270,'windows'),(322,150,'apps')]:
+            w.tap(x,y);w.snap(name)
+            if name=='apps':
+                self.assertIn('Блокнот',w.labels)
+                w.tap(190,134);w.snap('launch')
+                w.run(350);w.tap(233,270)
+            w.tap(233,393)
+        self.assertEqual(self.calls,[w.state.programs[0]])
+        self.assertLess(w.water,4096)
+    def test_paged_launcher(self):
+        w=self.watch(long=True)
+        w.tap(322,150);w.tap(330,330)
+        self.assertIn('2 / 3',w.labels)
+        w.run(1,(3,0,0,1))
+        self.assertIn('Steam',w.labels)
+        w.tap(190,134);w.run(350);w.tap(233,270)
+        self.assertEqual(self.calls,[w.state.programs[6]])
+        self.assertEqual(http(w.state,'/e','POST',w.auth,w.posts[-1])[0],409)
+        self.assertEqual(len(self.calls),1)
+    def test_reorder_disable_expire_cancel(self):
+        for op in ('reorder','disable','expire','cancel'):
+            w=self.watch()
+            w.tap(322,150);w.tap(190,134);w.run(350)
+            if op=='reorder':w.state.set_programs(w.state.programs[::-1])
+            if op=='disable':w.state.enable(APPS,False)
+            if op=='expire':w.run(6500)
+            if op=='cancel':w.tap(233,351)
+            w.tap(233,270)
+            self.assertFalse(self.calls,op)
+    def test_media_windows(self):
+        w=self.watch(minor=1)
+        w.tap(140,275);w.tap(234,242);w.tap(365,320);w.run(1,(3,0,0,-1))
+        w.tap(233,393);w.tap(322,270);w.tap(140,150);w.tap(310,305)
+        self.assertEqual(self.calls,['t','+','-','a'])
+        w.run(1,(1,310,305));w.run(1600,(2,310,305))
+        self.assertEqual(self.calls[-1],'z')
+        self.assertFalse(w.state.access())
+    def test_pause_no_replay(self):
+        w=self.watch();w.tap(140,275)
+        w.run(10,(1,230,242));w.run(30,(5,0,0));w.run(30,(6,0,0));w.run(150,(2,230,242))
+        self.assertFalse(self.calls)
+        w.reply=False;w.tap(233,242);w.run(8600);w.reply=True;w.run(4600)
+        self.assertFalse(self.calls)
 
+if __name__=='__main__':unittest.main(verbosity=2)

@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'agent'))
-from core import State,token
+from core import State
+from desktop import KEY,packet,read
 from startup import Startup
 from main import App
 from windows import Tunnel
@@ -21,7 +22,7 @@ class Stream:
     def sendall(self,b):self.response+=b
     def settimeout(self,t):pass
 
-def via_api(state,path='/p',method='GET',auth='',body=b'',extra=b'',armed=True):
+def via_api(state,path='/e',method='GET',auth='',body=b'',extra=b'',armed=True):
     request=f'{method} {path} HTTP/1.1\r\nHost: test.host\r\nX-Pulse-Key: {auth}\r\nContent-Length: {len(body)}\r\n'.encode()+extra+b'\r\n'+body
     sock=Stream(request)
     server=SimpleNamespace(state=state,site=state.funnel_site,armed=threading.Event())
@@ -33,6 +34,7 @@ def via_api(state,path='/p',method='GET',auth='',body=b'',extra=b'',armed=True):
 def example():
     s=State(b'w'*32,'phone-key')
     s.configure('pc.private.ts.net')
+    s.change_key(KEY)
     return s
 
 class FunnelTests(unittest.TestCase):
@@ -49,7 +51,7 @@ class FunnelTests(unittest.TestCase):
     def test_no_pairing(self):
         self.assertIsNone(self.s.pair_path)
         with self.assertRaises(ValueError):self.s.pairing()
-        for path in ('/','/setup',self.path,self.path+'/app','/p/other','/p?foo=1'):
+        for path in ('/','/setup',self.path,self.path+'/app','/p','/v','/e/other','/e?foo=1'):
             self.assertEqual(via_api(self.s,path,auth=self.s.header),(404,b''))
             self.assertEqual(arm.http(self.s,path,auth=self.s.header),(404,b''))
         self.assertEqual(arm.http(self.s,auth=self.s.header),(404,b''))
@@ -59,21 +61,23 @@ class FunnelTests(unittest.TestCase):
         self.assertEqual(via_api(self.s,auth=self.s.header,extra=b'X-Pulse-Key: duplicate\r\n'),(401,b''))
         self.assertEqual(via_api(self.s,auth=self.s.header,armed=False),(404,b''))
         self.assertEqual(via_api(self.s,auth=self.s.header,method='PUT'),(404,b''))
-        self.assertEqual(via_api(self.s,auth=self.s.header,method='POST',body=b'r'+b'0'*56),(403,b''))
+        self.assertEqual(via_api(self.s,auth=self.s.header,method='POST',body=b'r'+b'0'*56),(400,b''))
         self.assertEqual(self.s.pending,'-')
     def test_valid_status_and_cancel(self):
         s=self.s
         s.sample((47,63,45))
-        code,status=via_api(s,auth=s.header)
-        self.assertEqual(code,200)
-        self.assertTrue(status.startswith(b'P1047063045T'))
-        def cmd(op,status):
-            data=op+status[15:39]
-            return via_api(s,method='POST',auth=s.header,body=data+token(s.key,data))
-        a,b=cmd(b'r',status)
-        self.assertEqual((a,s.pending),(200,'r'))
-        self.assertEqual(cmd(b'r',status)[0],409)
-        self.assertEqual(cmd(b'c',b)[0],200)
+        def transport(**kw):return via_api(s,**kw)
+        def cmd(op,status=bytes(28)):
+            query=packet(s,op,challenge=status[16:28],transport=transport)
+            code,result=transport(method='POST',auth=s.header,body=query)
+            self.assertEqual(code,200)
+            self.assertEqual(transport(method='POST',auth=s.header,body=query)[0],409)
+            return read(query,result)
+        status=cmd(b'v')
+        self.assertEqual(status[5:8],bytes([47,63,45]))
+        pending=cmd(b'r',status)
+        self.assertEqual(s.pending,'r')
+        cmd(b'c',pending)
         self.assertEqual(s.pending,'-')
     def test_actual_watch_binary(self):
         w=arm.Watch()
@@ -82,9 +86,9 @@ class FunnelTests(unittest.TestCase):
         w.state.configure('pc.tail123.ts.net')
         self.assertEqual(w.state.package,old)
         with patch.object(arm,'http',via_api):
-            w.run(5200)
-            self.assertIn('ТЕСТОВЫЙ РЕЖИМ',w.labels)
-            w.tap(314,318);w.confirm()
+            w.run(5200);w.run(4600)
+            self.assertIn('ТЕСТ  /  E2E',w.labels)
+            w.tap(314,375);w.confirm()
             self.assertEqual(w.state.pending,'r')
             w.run(2010);w.tap(230,340)
             self.assertEqual(w.state.pending,'-')
@@ -156,13 +160,13 @@ class FunnelTests(unittest.TestCase):
                     if armed:api.armed.set()
                     else:api.armed.clear()
                     c=http.client.HTTPConnection(*api.server_address,timeout=2)
-                    try:c.request('GET','/p',headers={'X-Pulse-Key':s.header})
+                    try:c.request('GET','/e',headers={'X-Pulse-Key':s.header})
                     except PermissionError as exc:
                         if getattr(exc,'winerror',0)==10013:self.skipTest('Host policy blocks even loopback client connections')
                         raise
                     response=c.getresponse()
                     self.assertEqual(response.status,expected)
-                    self.assertEqual(len(response.read()),71 if armed else 0)
+                    self.assertEqual(len(response.read()),120 if armed else 0)
                     c.close()
             finally:api.shutdown();worker.join(2)
     def test_funnel_process_lifetime(self):
