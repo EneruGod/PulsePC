@@ -4,13 +4,15 @@ import tempfile,sys,unittest,tkinter as tk
 from unittest.mock import patch,MagicMock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'agent'))
 from startup import Startup,Reconnect
-from core import State,token
+from core import State
+from desktop import KEY,packet,read
 from main import App
 from windows import Tunnel
 
 def example(key=b'k'*32,header='header',name='pc.private.ts.net'):
     state=State(key,header)
     state.configure(name)
+    state.change_key(KEY)
     return state
 
 class LoginTests(unittest.TestCase):
@@ -51,6 +53,8 @@ class LoginTests(unittest.TestCase):
         self.assertTrue(self.reg.allowed(example()))
         for s in [example(header='other'),example(key=b'x'*32),example(name='new.private.ts.net')]:
             self.assertFalse(self.reg.allowed(s))
+        self.state.change_key(b'k'*32)
+        self.assertFalse(self.reg.allowed(self.state))
         self.reg.grant.write_bytes(b'x'*64)
         self.assertFalse(self.reg.allowed(example()))
         self.reg.grant.write_bytes(b'')
@@ -60,8 +64,9 @@ class LoginTests(unittest.TestCase):
         s=self.state
         self.reg.remember(s)
         s.set_live(True)
-        body=b'r'+s.request('GET',s.header,b'')[1][15:39]
-        command=body+token(s.key,body)
+        query=packet(s)
+        body=read(query,s.request('POST',s.header,query)[1])
+        command=packet(s,b'r',challenge=body[16:28])
         self.assertEqual(s.request('POST',s.header,command)[0],200)
         self.assertEqual(s.pending,'r')
         s.close()
